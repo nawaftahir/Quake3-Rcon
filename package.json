@@ -1,0 +1,52 @@
+{
+  "name": "quake3-rcon-js",
+  "version": "2.0.0",
+  "description": "A modern, reliable RCON client for Quake 3 / Call of Duty series servers. Promise-based, with retry logic, fragment accumulation, and proper error handling.",
+  "main": "src/rcon.js",
+  "exports": {
+    ".": "./src/rcon.js",
+    "./errors": "./src/errors.js"
+  },
+  "scripts": {
+    "start": "node ./bin/quake3-rcon",
+    "test": "jest --verbose",
+    "test:watch": "jest --watch",
+    "test:coverage": "jest --coverage"
+  },
+  "bin": {
+    "quake3-rcon": "bin/quake3-rcon"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "src/",
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nawaftahir/Quake3-Rcon"
+  },
+  "keywords": [
+    "quake",
+    "quake3",
+    "q3",
+    "cod",
+    "cod2",
+    "cod4",
+    "rcon",
+    "remote",
+    "console",
+    "udp",
+    "game-server",
+    "server-admin"
+  ],
+  "author": "Nawaf Tahir",
+  "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {
+    "jest": "^29.7.0"
+  }
+}
