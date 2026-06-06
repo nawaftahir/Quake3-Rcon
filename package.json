@@ -1,11 +1,19 @@
 {
   "name": "quake3-rcon-js",
-  "version": "2.0.0",
-  "description": "A modern, reliable RCON client for Quake 3 / Call of Duty series servers. Promise-based, with retry logic, fragment accumulation, and proper error handling.",
+  "version": "2.1.0",
+  "description": "A modern, reliable RCON client for Quake 3 / Call of Duty series servers. Promise-based, with retry logic, multi-fragment accumulation, AbortSignal support, 8-bit clean parsing, and TypeScript types.",
   "main": "src/rcon.js",
+  "types": "src/rcon.d.ts",
   "exports": {
-    ".": "./src/rcon.js",
-    "./errors": "./src/errors.js"
+    ".": {
+      "types": "./src/rcon.d.ts",
+      "default": "./src/rcon.js"
+    },
+    "./errors": {
+      "types": "./src/errors.d.ts",
+      "default": "./src/errors.js"
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "start": "node ./bin/quake3-rcon",
@@ -27,8 +35,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/nawaftahir/Quake3-Rcon"
+    "url": "git+https://github.com/nawaftahir/Quake3-Rcon.git"
   },
+  "bugs": {
+    "url": "https://github.com/nawaftahir/Quake3-Rcon/issues"
+  },
+  "homepage": "https://github.com/nawaftahir/Quake3-Rcon#readme",
   "keywords": [
     "quake",
     "quake3",

@@ -5,11 +5,25 @@ const { EventEmitter } = require('node:events');
 const { RconError } = require('./errors');
 
 // ── Protocol constants ─────────────────────────────────────────────
-// Q3 OOB wire format (ref: Valve Developer Wiki, B3 Bot rcon.py)
+// Q3 / id-tech3 connectionless ("out of band") wire format.
+// Verified against id-Software/Quake-III-Arena code/server/sv_main.c:
 //   Request:  0xFF×4 + "rcon <password> <command>\n"
-//   Response: 0xFF×4 + "print\n" + <body>   (per-fragment)
+//             Parsed server-side via MSG_ReadStringLine + Cmd_TokenizeString,
+//             so the trailing '\n' terminates the line and the password is
+//             argv(1), the command argv(2..).
+//   Response: 0xFF×4 + "print\n" + <chunk>, emitted once per redirect flush by
+//             SV_FlushRedirect (NET_OutOfBandPrint "print\n%s"). The redirect
+//             buffer is SV_OUTPUTBUF_LENGTH (1024-16 = 1008) bytes, so a large
+//             "status" reply arrives as several independent "print\n" packets —
+//             each a complete UDP datagram with its own header.
 const RESPONSE_TYPE = 'print\n';
 const RESPONSE_HEADER_LEN = 4 + RESPONSE_TYPE.length; // 10 bytes
+
+// Q3 strings are 8-bit clean (raw byte stream, effectively Latin-1). Player
+// names and chat routinely carry bytes 0x80–0xFF. Decoding as 'ascii' masks the
+// high bit (0xDC "Ü" → 0x5C "\"), silently corrupting names; 'latin1' is a
+// loss-less superset of ASCII that round-trips every byte 1:1.
+const WIRE_ENCODING = 'latin1';
 
 // ── Defaults ────────────────────────────────────────────────────────
 const DEFAULT_PORT             = 27960;
@@ -19,30 +33,30 @@ const DEFAULT_MAX_RETRIES      = 2;     // automatic retry on timeout (like B3 B
 const RETRY_DELAY              = 50;    // ms — pause between retries (like B3 Bot)
 
 /**
- * Quake 3 / CoD RCON client.
+ * Quake 3 / Call of Duty RCON client.
  *
- * Addresses every defect documented in ANALYSIS.md §2.1–§2.21:
- *   • No throw inside async callbacks — all errors surface as rejections or 'error' events
- *   • Persistent socket — one UDP socket for the lifetime of the instance
- *   • Sequential command queue — prevents interleaved responses (Q3 has no packet IDs)
- *   • Fragment accumulation — dual-timeout design (connect + fragment)
- *   • Full 10-byte header stripping — removes 0xFF×4 + "print\n"
- *   • Proper Error objects with .code for programmatic handling
- *   • Config is copied and frozen — caller's object is never mutated
- *   • Password is never logged, even in debug mode
- *   • Configurable IPv4/IPv6 socket type
- *   • Retry logic with configurable maxRetries
+ * Design notes:
+ *   • No throw inside async callbacks — all errors surface as rejections or
+ *     'error' events.
+ *   • Persistent socket — one UDP socket for the lifetime of the instance,
+ *     unref'd so it never keeps the event loop alive on its own.
+ *   • Sequential command queue — Q3 RCON has no packet IDs, so serialization is
+ *     the only reliable way to associate a response with its command.
+ *   • Fragment accumulation — dual-timeout design (connect + fragment) collects
+ *     the multiple "print\n" packets that make up a large reply.
+ *   • Full 10-byte header stripping — removes 0xFF×4 + "print\n".
+ *   • 8-bit clean — wire data is decoded as Latin-1, preserving extended
+ *     characters in player names.
+ *   • Config is copied and frozen — the caller's object is never mutated, and
+ *     the password is never logged, even in debug mode.
  *
  * @example
  *   const { Rcon } = require('quake3-rcon-js');
- *   const rcon = new Rcon({ address: '127.0.0.1', password: 'secret' });
+ *   const rcon = new Rcon({ address: '127.0.0.1', password: 'secret', port: 28960 });
  *
- *   // Promise API
- *   const status = await rcon.send('status');
- *
- *   // Callback API (Node error-first convention)
- *   rcon.send('status', (err, response) => { ... });
- *
+ *   const status = await rcon.send('status');          // Promise API
+ *   rcon.send('status', (err, response) => { ... });    // callback API
+ *   await rcon.send('say hi', { awaitResponse: false }); // fire-and-forget
  *   await rcon.close();
  */
 class Rcon extends EventEmitter {
@@ -62,6 +76,9 @@ class Rcon extends EventEmitter {
     /** @type {boolean} Whether close() has been called */
     #closed;
 
+    /** @type {((err: Error|null, result?: string) => void)|null} Settler for the in-flight command */
+    #activeSettle;
+
     /**
      * @param {Object}  options
      * @param {string}  options.address          — Server IP or hostname
@@ -76,7 +93,7 @@ class Rcon extends EventEmitter {
     constructor(options) {
         super();
 
-        // ── Input validation (§2.7 — validate BEFORE creating any socket) ──
+        // ── Input validation (validate BEFORE creating any socket) ─────────
         if (!options || typeof options !== 'object') {
             throw new RconError('Options must be a non-null object', 'EINVAL');
         }
@@ -111,7 +128,7 @@ class Rcon extends EventEmitter {
             }
         }
 
-        // ── Freeze config — never mutate caller's object (§2.5 fix) ────────
+        // ── Freeze config — never mutate the caller's object ───────────────
         this.#config = Object.freeze({
             address:         options.address,
             password:        options.password,
@@ -123,10 +140,11 @@ class Rcon extends EventEmitter {
             socketType:      options.ipv6 ? 'udp6' : 'udp4',
         });
 
-        this.#socket     = null;
-        this.#queue      = [];
-        this.#processing = false;
-        this.#closed     = false;
+        this.#socket       = null;
+        this.#queue        = [];
+        this.#processing   = false;
+        this.#closed       = false;
+        this.#activeSettle = null;
 
         this.#debug(`Initialized for ${this.#config.address}:${this.#config.port} [${this.#config.socketType}]`);
     }
@@ -140,10 +158,14 @@ class Rcon extends EventEmitter {
      *
      * **Promise mode** (recommended):
      *   const response = await rcon.send('status');
+     *   const response = await rcon.send('status', { timeout: 3000, signal });
      *
      * **Callback mode** (error-first, Node convention):
      *   rcon.send('status', (err, response) => { ... });
      *   rcon.send('status', (err, response) => { ... }, 3000);
+     *
+     * **Fire-and-forget** (skip response waiting):
+     *   await rcon.send('say hello', { awaitResponse: false });
      *
      * @param   {string}          command             — RCON command to execute
      * @param   {Function|Object} [callbackOrOptions] — Callback or per-command options
@@ -151,18 +173,11 @@ class Rcon extends EventEmitter {
      * @returns {Promise<string>|void}
      */
     send(command, callbackOrOptions, timeout) {
-        // ── Validate command ────────────────────────────────────────────
-        if (typeof command !== 'string' || command.length === 0) {
-            const err = new RconError('Command must be a non-empty string', 'EINVAL');
-            if (typeof callbackOrOptions === 'function') {
-                callbackOrOptions(err, null);
-                return;
-            }
-            return Promise.reject(err);
-        }
-
-        if (this.#closed) {
-            const err = new RconError('Connection is closed', 'ECLOSED');
+        // ── Validate early — surface errors synchronously where possible ─
+        try {
+            this.#validateCommand(command);
+            this.#assertOpen();
+        } catch (err) {
             if (typeof callbackOrOptions === 'function') {
                 callbackOrOptions(err, null);
                 return;
@@ -174,19 +189,18 @@ class Rcon extends EventEmitter {
         if (typeof callbackOrOptions === 'function') {
             const callback = callbackOrOptions;
             const opts = typeof timeout === 'number' ? { timeout } : {};
-            this.#enqueue(command, opts)
+            this.#dispatch(command, opts)
                 .then(response => callback(null, response))
                 .catch(err => callback(err, null));
             return;
         }
 
         // ── Promise mode ───────────────────────────────────────────────
-        const options = callbackOrOptions || {};
-        return this.#enqueue(command, options);
+        return this.#dispatch(command, callbackOrOptions || {});
     }
 
     /**
-     * Alias for send() — matches gorcon's API naming.
+     * Alias for send() — matches the API naming used by gorcon and similar clients.
      * @param   {string} command
      * @param   {Object} [options]
      * @returns {Promise<string>}
@@ -196,24 +210,78 @@ class Rcon extends EventEmitter {
     }
 
     /**
+     * Send an RCON command without waiting for a response.
+     *
+     * Uses a disposable one-shot UDP socket (not the persistent one) so it
+     * doesn't interfere with the command queue or fragment accumulation.
+     * Resolves with '' on successful send, rejects on socket/send error.
+     *
+     * Useful for fire-and-forget commands like `say`, `tell`, or `fast_restart`
+     * where the server response is irrelevant.
+     *
+     * @param   {string} command — RCON command to fire
+     * @returns {Promise<string>} Resolves with '' on success
+     */
+    async notify(command) {
+        this.#validateCommand(command);
+        this.#assertOpen();
+
+        const packet = this.#buildPacket(command);
+        const socket = dgram.createSocket(this.#config.socketType);
+
+        return new Promise((resolve, reject) => {
+            let settled = false;
+
+            const settle = (err) => {
+                if (settled) return;
+                settled = true;
+                try { socket.close(); } catch { /* ignore close errors on one-shot socket */ }
+                if (err) reject(err);
+                else resolve('');
+            };
+
+            socket.on('error', (err) => {
+                settle(new RconError(`Socket error: ${err.message}`, 'ESOCKET'));
+            });
+
+            socket.send(packet, 0, packet.length, this.#config.port, this.#config.address, (err) => {
+                if (err) {
+                    settle(new RconError(`Send failed: ${err.message}`, 'ESEND'));
+                    return;
+                }
+                settle(null);
+            });
+        });
+    }
+
+    /**
      * Close the connection and release all resources.
-     * Pending queued commands are rejected with ECLOSED.
+     * Pending queued commands and any in-flight command are rejected with ECLOSED.
+     * Idempotent — safe to call multiple times.
      * @returns {Promise<void>}
      */
     async close() {
         if (this.#closed) return;
         this.#closed = true;
 
-        // Reject all queued (not yet in-flight) commands
+        // Reject all queued (not yet in-flight) commands.
         while (this.#queue.length > 0) {
-            const { reject } = this.#queue.shift();
-            reject(new RconError('Connection closed', 'ECLOSED'));
+            const entry = this.#queue.shift();
+            this.#detachQueueAbort(entry);
+            entry.reject(new RconError('Connection closed', 'ECLOSED'));
+        }
+
+        // Abort the in-flight command immediately instead of letting it wait out
+        // its full timeout and surface a misleading ETIMEOUT.
+        if (this.#activeSettle) {
+            this.#activeSettle(new RconError('Connection closed', 'ECLOSED'));
         }
 
         const socket = this.#socket;
         this.#socket = null;
 
         if (socket) {
+            socket.removeAllListeners('message');
             return new Promise(resolve => {
                 socket.close(() => {
                     this.emit('close');
@@ -230,12 +298,50 @@ class Rcon extends EventEmitter {
     // ════════════════════════════════════════════════════════════════════
 
     /**
+     * Validate per-command options, then route to notify() (fire-and-forget)
+     * or the sequential queue.
+     */
+    #dispatch(command, options) {
+        const signal = options && options.signal;
+        if (signal != null &&
+            (typeof signal.addEventListener !== 'function' ||
+             typeof signal.removeEventListener !== 'function')) {
+            return Promise.reject(new RconError('signal must be an AbortSignal', 'EINVAL'));
+        }
+        if (signal && signal.aborted) {
+            return Promise.reject(new RconError('Operation aborted', 'ECANCELED'));
+        }
+        if (options && options.awaitResponse === false) {
+            return this.notify(command);
+        }
+        return this.#enqueue(command, options);
+    }
+
+    /**
      * Add a command to the sequential queue.
      * Returns a Promise that resolves when this specific command completes.
      */
     #enqueue(command, options) {
         return new Promise((resolve, reject) => {
-            this.#queue.push({ command, options, resolve, reject });
+            const entry = { command, options, resolve, reject, onQueueAbort: null };
+
+            // Honor an abort that fires while the command is still waiting in the
+            // queue behind a slower one — without this, the signal would only be
+            // observed once the command reaches the front and goes in-flight.
+            const signal = options && options.signal;
+            if (signal) {
+                const onAbort = () => {
+                    const i = this.#queue.indexOf(entry);
+                    if (i !== -1) {
+                        this.#queue.splice(i, 1);
+                        reject(new RconError('Operation aborted', 'ECANCELED'));
+                    }
+                };
+                entry.onQueueAbort = onAbort;
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+
+            this.#queue.push(entry);
             if (!this.#processing) {
                 this.#processQueue();
             }
@@ -243,16 +349,43 @@ class Rcon extends EventEmitter {
     }
 
     /**
+     * Detach the enqueue-time abort listener once a command leaves the queue
+     * (either to go in-flight, where #sendOnce takes over the signal, or because
+     * the connection closed). Prevents a leaked listener and double-handling.
+     */
+    #detachQueueAbort(entry) {
+        if (entry.onQueueAbort && entry.options && entry.options.signal) {
+            entry.options.signal.removeEventListener('abort', entry.onQueueAbort);
+            entry.onQueueAbort = null;
+        }
+    }
+
+    /**
      * Process enqueued commands one at a time.
-     * Q3 RCON has no packet IDs — serialization is the only way to
-     * reliably associate responses with commands (§2.11, §5).
+     * Q3 RCON has no packet IDs — serialization is the only way to reliably
+     * associate responses with commands.
      */
     async #processQueue() {
         if (this.#processing) return;
         this.#processing = true;
 
         while (this.#queue.length > 0) {
-            const { command, options, resolve, reject } = this.#queue.shift();
+            const entry = this.#queue.shift();
+            const { command, options, resolve, reject } = entry;
+
+            // From here on #sendOnce owns the signal, so drop the queue-time listener.
+            this.#detachQueueAbort(entry);
+
+            // Conditions may have changed while this command sat in the queue.
+            if (this.#closed) {
+                reject(new RconError('Connection closed', 'ECLOSED'));
+                continue;
+            }
+            if (options && options.signal && options.signal.aborted) {
+                reject(new RconError('Operation aborted', 'ECANCELED'));
+                continue;
+            }
+
             try {
                 const response = await this.#sendWithRetry(command, options);
                 resolve(response);
@@ -269,8 +402,9 @@ class Rcon extends EventEmitter {
     // ════════════════════════════════════════════════════════════════════
 
     /**
-     * Send a command with automatic retry on timeout (§2.12 fix).
-     * Mirrors B3 Bot's maxRetries + inter-retry delay pattern.
+     * Send a command with automatic retry on timeout.
+     * Mirrors B3 Bot's maxRetries + inter-retry delay pattern. Terminal errors
+     * (closed connection, aborted request) are never retried.
      */
     async #sendWithRetry(command, options = {}) {
         const maxRetries = options.maxRetries ?? this.#config.maxRetries;
@@ -281,6 +415,9 @@ class Rcon extends EventEmitter {
                 return await this.#sendOnce(command, options);
             } catch (err) {
                 lastError = err;
+                if (err.code === 'ECLOSED' || err.code === 'ECANCELED') {
+                    break; // can't succeed — stop immediately
+                }
                 if (attempt < maxRetries) {
                     this.#debug(`Attempt ${attempt + 1}/${maxRetries + 1} failed: ${err.message}`);
                     await new Promise(r => setTimeout(r, RETRY_DELAY));
@@ -298,12 +435,12 @@ class Rcon extends EventEmitter {
     /**
      * Send one RCON command and collect all response fragments.
      *
-     * Dual-timeout design (§2.9 fix):
-     *   connectTimeout  — max time waiting for the FIRST response packet
+     * Dual-timeout design:
+     *   timeout         — max time waiting for the FIRST response packet
      *   fragmentTimeout — max silence between consecutive fragments
      *                     (reset on every incoming packet)
      *
-     * This mirrors B3 Bot's select.select() loop but in Node's event model.
+     * This mirrors B3 Bot's select.select() loop in Node's event model.
      */
     #sendOnce(command, options = {}) {
         return new Promise((resolve, reject) => {
@@ -311,8 +448,13 @@ class Rcon extends EventEmitter {
                 return reject(new RconError('Connection is closed', 'ECLOSED'));
             }
 
-            const timeout         = options.timeout         || this.#config.timeout;
-            const fragmentTimeout = options.fragmentTimeout || this.#config.fragmentTimeout;
+            const signal = options.signal;
+            if (signal && signal.aborted) {
+                return reject(new RconError('Operation aborted', 'ECANCELED'));
+            }
+
+            const timeout         = options.timeout         ?? this.#config.timeout;
+            const fragmentTimeout = options.fragmentTimeout ?? this.#config.fragmentTimeout;
             const socket          = this.#ensureSocket();
             const packet          = this.#buildPacket(command);
 
@@ -321,11 +463,15 @@ class Rcon extends EventEmitter {
             let fragmentTimer  = null;
             let settled        = false;
 
+            const onAbort = () => settle(new RconError('Operation aborted', 'ECANCELED'));
+
             // ── Cleanup helper — remove listeners & timers ──────────────
             const cleanup = () => {
                 clearTimeout(connectTimer);
                 clearTimeout(fragmentTimer);
                 socket.removeListener('message', onMessage);
+                if (signal) signal.removeEventListener('abort', onAbort);
+                this.#activeSettle = null;
             };
 
             // ── Settle helper — resolve or reject exactly once ──────────
@@ -341,6 +487,9 @@ class Rcon extends EventEmitter {
                 }
             };
 
+            // Let close() abort this command promptly with ECLOSED.
+            this.#activeSettle = settle;
+
             // ── Fragment handler ────────────────────────────────────────
             const onMessage = (message) => {
                 clearTimeout(connectTimer);
@@ -348,7 +497,7 @@ class Rcon extends EventEmitter {
 
                 responseBuffer += this.#parseFragment(message);
 
-                // Wait for additional fragments (reset on every packet)
+                // Wait for additional fragments (reset on every packet).
                 fragmentTimer = setTimeout(() => {
                     settle(null, responseBuffer);
                 }, fragmentTimeout);
@@ -356,12 +505,14 @@ class Rcon extends EventEmitter {
 
             socket.on('message', onMessage);
 
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
             // ── Connect timeout — no response at all ────────────────────
             connectTimer = setTimeout(() => {
                 settle(new RconError(`No response within ${timeout}ms`, 'ETIMEOUT'));
             }, timeout);
 
-            // ── Send the UDP packet (§2.3 fix — no throw in callback) ──
+            // ── Send the UDP packet (no throw in callback) ──────────────
             this.#debug(`Sending: ${command}`);
             socket.send(packet, 0, packet.length, this.#config.port, this.#config.address, (err) => {
                 if (err) {
@@ -376,8 +527,8 @@ class Rcon extends EventEmitter {
     // ════════════════════════════════════════════════════════════════════
 
     /**
-     * Lazily create or return the persistent UDP socket (§2.14 fix).
-     * Also registers the socket error handler (§2.15 fix).
+     * Lazily create or return the persistent UDP socket, registering the
+     * socket-level error handler on first creation.
      */
     #ensureSocket() {
         if (this.#socket) return this.#socket;
@@ -386,8 +537,16 @@ class Rcon extends EventEmitter {
 
         this.#socket.on('error', (err) => {
             this.#debug(`Socket error: ${err.message}`);
-            this.emit('error', new RconError(`Socket error: ${err.message}`, 'ESOCKET'));
+            // Only emit 'error' if a listener is attached. An unhandled 'error'
+            // event on an EventEmitter throws and would crash the host process —
+            // unacceptable for a long-running server that forgot to subscribe.
+            if (this.listenerCount('error') > 0) {
+                this.emit('error', new RconError(`Socket error: ${err.message}`, 'ESOCKET'));
+            }
         });
+
+        // Don't let an idle socket keep the process alive if close() is forgotten.
+        this.#socket.unref();
 
         return this.#socket;
     }
@@ -397,17 +556,35 @@ class Rcon extends EventEmitter {
     // ════════════════════════════════════════════════════════════════════
 
     /**
+     * Validate command argument.
+     */
+    #validateCommand(command) {
+        if (typeof command !== 'string' || command.length === 0) {
+            throw new RconError('Command must be a non-empty string', 'EINVAL');
+        }
+    }
+
+    /**
+     * Assert the connection has not been closed.
+     */
+    #assertOpen() {
+        if (this.#closed) {
+            throw new RconError('Connection is closed', 'ECLOSED');
+        }
+    }
+
+    /**
      * Build a Q3 OOB RCON packet.
      * Format:  0xFF×4 + "rcon <password> <command>\n"
      *
-     * Uses Buffer.from() for correct byte-length calculation (§2.6 fix).
-     * The original used String.length for allocation which breaks on
-     * multi-byte characters.
+     * Buffer.from() with Latin-1 gives a correct byte length even for extended
+     * characters; Buffer.alloc() (not allocUnsafe) zero-fills so no stale heap
+     * memory can leak into the packet alongside the password.
      */
     #buildPacket(command) {
         const content = `rcon ${this.#config.password} ${command}\n`;
-        const payload = Buffer.from(content, 'ascii');
-        const packet  = Buffer.allocUnsafe(4 + payload.length);
+        const payload = Buffer.from(content, WIRE_ENCODING);
+        const packet  = Buffer.alloc(4 + payload.length);
         packet[0] = 0xFF;
         packet[1] = 0xFF;
         packet[2] = 0xFF;
@@ -419,30 +596,29 @@ class Rcon extends EventEmitter {
     /**
      * Parse a single response fragment.
      * Strips the full 10-byte header: 0xFF×4 (4 bytes) + "print\n" (6 bytes).
-     *
-     * The original only stripped 4 bytes (.slice(4).trim()), leaking
-     * "print\n" into every response — confirmed by Issue #4 (§2.8 fix).
+     * Each fragment is a complete UDP datagram, so the header is always intact.
      */
     #parseFragment(message) {
         if (message.length < 4) return '';
 
-        // Verify OOB magic header
+        // Verify OOB magic header.
         if (message[0] !== 0xFF || message[1] !== 0xFF ||
             message[2] !== 0xFF || message[3] !== 0xFF) {
             this.#debug('Received packet without valid OOB magic header');
             return '';
         }
 
-        // Strip "print\n" response type when present (standard RCON response)
+        // Strip the "print\n" response type when present (standard RCON reply).
         if (message.length >= RESPONSE_HEADER_LEN) {
-            const typeStr = message.toString('ascii', 4, RESPONSE_HEADER_LEN);
+            const typeStr = message.toString(WIRE_ENCODING, 4, RESPONSE_HEADER_LEN);
             if (typeStr === RESPONSE_TYPE) {
-                return message.toString('ascii', RESPONSE_HEADER_LEN);
+                return message.toString(WIRE_ENCODING, RESPONSE_HEADER_LEN);
             }
         }
 
-        // Fallback: strip only magic bytes (non-standard response types)
-        return message.toString('ascii', 4);
+        // Fallback: strip only the magic bytes (non-standard response types,
+        // e.g. getstatus → "statusResponse\n").
+        return message.toString(WIRE_ENCODING, 4);
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -450,7 +626,7 @@ class Rcon extends EventEmitter {
     // ════════════════════════════════════════════════════════════════════
 
     /**
-     * Conditional debug logger (§2.17 fix — NEVER logs the password).
+     * Conditional debug logger — NEVER logs the password.
      */
     #debug(message) {
         if (this.#config.debug) {
